@@ -390,7 +390,9 @@ def main():
         nse_alerts = scan_yf_group(nse_tickers, nse_names, NSE_FVG_TFS, True, state)
         if nse_alerts:
             send_telegram("📈 <b>NSE F&O MTF FVG ALERT (15m)</b>\n\n" + "\n\n".join(nse_alerts))
-
+    if FORCE_RUN and not (crypto_alerts or (is_commodity_open() and comm_alerts) or (is_nse_open() and nse_alerts)):
+        send_telegram("✅ <b>FVG Bot ટેસ્ટ સફળ!</b>\nહાલમાં છેલ્લી 15m કેન્ડલમાં કોઈ નવું FVG ટચ નથી.")
+        
     save_state(state)
     print("Scan completed successfully.")
 
