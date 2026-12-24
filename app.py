@@ -1,19 +1,19 @@
 import csv
-import uuid
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-
-INSTANCE_ID = uuid.uuid4().hex[:4].upper()
 import gc
 import html
 import io
 import os
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 from flask import Flask, jsonify
 import pandas as pd
 import requests
@@ -49,10 +49,14 @@ DEFAULT_NSE = [
 ]
 
 IST = ZoneInfo("Asia/Kolkata")
+INSTANCE_ID = uuid.uuid4().hex[:4].upper()
+LOCK_FILE_PATH = "/tmp/fvg_scanner.lock"
+
 app = Flask(__name__)
 
 ACTIVE_SYMBOLS = []
 STATUS = {
+    "instance_id": INSTANCE_ID,
     "mode": "NSE F&O Stocks Only — 1H Confirm (4H/D/W FVG Touch + Color Change → Next 1H Green/Red Close)",
     "started_at": datetime.now(IST).strftime("%d-%b %I:%M:%S %p IST"),
     "last_scan": "Starting...",
@@ -118,6 +122,7 @@ def fetch_nse_fno_from_web():
             or " " in sym
             or sym in INDEX_SYMBOLS
             or sym.startswith("NIFTY")
+            or sym == "TATAMOTORS"
         ):
             continue
         has_valid_lot = any(
@@ -170,7 +175,7 @@ def refresh_fno_symbols(current_symbols):
             return web_syms
         except Exception as e:
             STATUS["last_error"] = f"NSE CSV fallback: {e}"
-            print(f"NSE CSV auto-fetch failed ({e}); using {NSE_STOCKS_FILE}", flush=True)
+            print(f"[{INSTANCE_ID}] NSE CSV auto-fetch failed ({e}); using {NSE_STOCKS_FILE}", flush=True)
 
     file_syms = load_nse_symbols_from_file()
     if file_syms:
@@ -184,6 +189,7 @@ def send_telegram(msg):
         STATUS["last_error"] = "TELEGRAM_TOKEN or TELEGRAM_CHAT_ID missing"
         print("Telegram Token/Chat ID સેટ નથી:\n", msg, flush=True)
         return False
+
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     chunks = []
     remaining = msg
@@ -208,7 +214,7 @@ def send_telegram(msg):
         return True
     except Exception as e:
         STATUS["last_error"] = f"Telegram Error: {e}"
-        print(f"Telegram Error: {e}", flush=True)
+        print(f"[{INSTANCE_ID}] Telegram Error: {e}", flush=True)
         return False
 
 
@@ -489,7 +495,7 @@ def scan_nse_fno(tickers, htf_cache, last_closed_ts, alerted_ids, allow_alert):
                 d1w = yf.download(need_dw, period="3y", interval="1wk", group_by="ticker", progress=False, auto_adjust=False, threads=False)
         except Exception as e:
             STATUS["last_error"] = f"YF batch {b_idx}: {e}"
-            print(f"YF batch error: {e}", flush=True)
+            print(f"[{INSTANCE_ID}] YF batch error: {e}", flush=True)
             continue
 
         is_single_dw = len(need_dw) == 1
@@ -528,7 +534,7 @@ def scan_nse_fno(tickers, htf_cache, last_closed_ts, alerted_ids, allow_alert):
                 alerts.extend(sym_alerts)
                 pending_ids.extend(trig_ids)
             except Exception as e:
-                print(f"Ticker error {t}: {e}", flush=True)
+                print(f"[{INSTANCE_ID}] Ticker error {t}: {e}", flush=True)
 
         del d1h, d1d, d1w
         gc.collect()
@@ -537,7 +543,7 @@ def scan_nse_fno(tickers, htf_cache, last_closed_ts, alerted_ids, allow_alert):
     STATUS["scan_progress"] = "Idle"
 
     if alerts:
-        msg = "📈 <b>NSE F&amp;O 1H FVG CONFIRM ALERT</b>\n\n" + "\n\n".join(alerts)
+        msg = f"📈 <b>NSE F&amp;O 1H FVG CONFIRM ALERT</b> <code>[{INSTANCE_ID}]</code>\n\n" + "\n\n".join(alerts)
         if send_telegram(msg):
             STATUS["alerts_sent"] += len(alerts)
             for k, v in pending_ts.items():
@@ -576,7 +582,7 @@ def scanner_loop():
             if not boot_notified:
                 boot_notified = True
                 send_telegram(
-                    f"🚀 <b>NSE F&amp;O 1H FVG Bot શરૂ થઈ ગયું!</b>\n"
+                    f"🚀 <b>NSE F&amp;O 1H FVG Bot શરૂ થઈ ગયું!</b> <code>[{INSTANCE_ID}]</code>\n"
                     f"Condition: 4H / D / W FVG Touch + Color Change → Next 1H Green/Red Close\n"
                     f"List: {STATUS['symbols_source']}\n"
                     f"⏳ પહેલો બેઝલાઇન સ્કેન ચાલુ છે..."
@@ -601,7 +607,7 @@ def scanner_loop():
                 if not startup_done:
                     startup_done = True
                     send_telegram(
-                        f"✅ <b>પહેલો સ્કેન પૂરો — લાઇવ એલર્ટ તૈયાર!</b>\n"
+                        f"✅ <b>પહેલો સ્કેન પૂરો — લાઇવ એલર્ટ તૈયાર!</b> <code>[{INSTANCE_ID}]</code>\n"
                         f"List: {STATUS['symbols_source']}\n"
                         f"Untested FVG: {STATUS['untested_boxes']} | Waiting Next 1H: {STATUS['pending_confirmations']}"
                     )
@@ -610,23 +616,43 @@ def scanner_loop():
                 STATUS["last_scan"] = f"NSE Closed ({datetime.now(IST).strftime('%d-%b %I:%M %p IST')})"
         except Exception as e:
             STATUS["last_error"] = f"Loop error: {e}"
-            print(f"Loop error: {e}", flush=True)
+            print(f"[{INSTANCE_ID}] Loop error: {e}", flush=True)
 
         time.sleep(LOOP_SLEEP_SECONDS)
 
 
-# ================= Flask વેબ રૂટ્સ =================
+# ================= Flask વેબ રૂટ્સ + સિંગલ-ઇન્સ્ટન્સ લોક =================
+_scanner_lock_file = None
 _started_pid = None
 _lock = threading.Lock()
 
 
 def start_scanner_once():
-    global _started_pid
-    pid = os.getpid()
+    global _scanner_lock_file, _started_pid
     with _lock:
-        if _started_pid != pid:
-            _started_pid = pid
-            threading.Thread(target=scanner_loop, daemon=True).start()
+        if _scanner_lock_file is not None:
+            return
+        if fcntl is not None:
+            lock_f = None
+            try:
+                lock_f = open(LOCK_FILE_PATH, "a+")
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_f.seek(0)
+                lock_f.truncate()
+                lock_f.write(f"{os.getpid()}:{INSTANCE_ID}\n")
+                lock_f.flush()
+                _scanner_lock_file = lock_f
+                threading.Thread(target=scanner_loop, daemon=True).start()
+                print(f"[{INSTANCE_ID}] Scanner started in PID {os.getpid()}", flush=True)
+            except OSError:
+                if lock_f:
+                    lock_f.close()
+        else:
+            pid = os.getpid()
+            if _started_pid != pid:
+                _started_pid = pid
+                threading.Thread(target=scanner_loop, daemon=True).start()
+                print(f"[{INSTANCE_ID}] Scanner started in PID {pid}", flush=True)
 
 
 @app.before_request
@@ -656,7 +682,7 @@ def list_symbols():
 @app.route("/test")
 def test_alert():
     ok = send_telegram(
-        f"✅ <b>NSE F&amp;O 1H FVG ટેસ્ટ સફળ!</b>\n"
+        f"✅ <b>NSE F&amp;O 1H FVG ટેસ્ટ સફળ!</b> <code>[{INSTANCE_ID}]</code>\n"
         f"List: {STATUS['symbols_source']}\n"
         f"Progress: {STATUS['scan_progress']}\n"
         f"Untested FVG: {STATUS['untested_boxes']} | Waiting Next 1H: {STATUS['pending_confirmations']}\n"
@@ -668,4 +694,4 @@ def test_alert():
 start_scanner_once()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), use_reloader=False)
