@@ -1,4 +1,11 @@
 import csv
+import uuid
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+INSTANCE_ID = uuid.uuid4().hex[:4].upper()
 import gc
 import html
 import io
