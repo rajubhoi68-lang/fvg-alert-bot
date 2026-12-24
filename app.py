@@ -1,5 +1,7 @@
+import csv
 import gc
 import html
+import io
 import os
 import threading
 import time
@@ -10,40 +12,44 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-# ================= સેટિંગ્સ =================
+# ================= સેટિંગ્સ (ફક્ત NSE F&O સ્ટોક્સ) =================
 BOT_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-CRYPTO_SYMBOLS = ["BTCUSDT"]
-COMMODITY_SYMBOLS = {
-    "GC=F": "GOLD (COMEX)",
-    "CL=F": "CRUDE OIL (WTI)",
-}
 NSE_STOCKS_FILE = "nse_stocks.txt"
+NSE_FNO_CSV_URL = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
+AUTO_FETCH_NSE_FNO = True        # True = NSE ની ઓફિશિયલ ફાઈલમાંથી રોજ આપોઆપ F&O લિસ્ટ અપડેટ
+REFRESH_FNO_LIST_HOURS = 24
+MAX_NSE_SYMBOLS = None           # None = બધા NSE F&O સ્ટોક્સ (~218+) સ્કેન થશે
+
+FVG_TFS = ["4h", "1d", "1w"]     # ફક્ત 4H, D અને W FVG
+CHANGE_LVL = True                # Price touch સાથે બોક્સ લેવલ બદલવું (pmk07 મુજબ)
+ALERT_ON_RETEST = False          # False = ફક્ત ફ્રેશ ટચ (જ્યારે FVG નો કલર બદલાય ત્યારે જ)
+
+LOOP_SLEEP_SECONDS = 60          # લૂપ ચેક ઇન્ટરવલ
+CLOSE_WINDOW_COOLDOWN = 90       # 1H ક્લોઝ વિન્ડોમાં દર 90 સેકન્ડે સ્કેન
+OFF_WINDOW_COOLDOWN = 600        # બાકીના માર્કેટ સમયમાં દર 10 મિનિટે બેકઅપ સ્કેન
+REFRESH_DW_HOURS = 6             # D અને W ડેટા દર 6 કલાકે રિફ્રેશ (RAM અને રેટ-લિમિટ બચાવવા)
+BATCH_SIZE = 20                  # Render 512MB RAM માટે સેફ બેચ સાઇઝ
+
+INDEX_SYMBOLS = {
+    "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY",
+    "NIFTYNXT50", "NIFTYFPI", "INDIAVIX",
+}
 DEFAULT_NSE = [
-    "^NSEI", "^NSEBANK", "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS",
-    "SBIN.NS", "INFY.NS", "TCS.NS", "LT.NS", "AXISBANK.NS",
+    "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "INFY.NS",
+    "TCS.NS", "LT.NS", "AXISBANK.NS", "KOTAKBANK.NS", "BHARTIARTL.NS",
 ]
-MAX_NSE_SYMBOLS = 50                 # Render 512MB RAM માટે સેફ લિમિટ (વધુ સ્ટોક્સ માટે 100/200 કરી શકો)
-
-FVG_TFS = ["4h", "1d", "1w"]         # ફક્ત 4H, D અને W FVG
-CHANGE_LVL = True                    # Price touch સાથે બોક્સ લેવલ બદલવું (pmk07 મુજબ)
-ALERT_ON_RETEST = False              # False = ફક્ત ફર્સ્ટ ટચ (જ્યારે FVG નો કલર બદલાય ત્યારે જ)
-
-LOOP_SLEEP_SECONDS = 60              # દર 60 સેકન્ડે લૂપ ચેક
-YF_FALLBACK_SECONDS = 300            # ક્લોઝ વિન્ડો બહાર દર 5 મિનિટે YF બેકઅપ ચેક
-REFRESH_DW_MINUTES = 60              # D અને W ડેટા દર 60 મિનિટે રિફ્રેશ (રેટ-લિમિટ અને RAM બચાવવા)
-BATCH_SIZE = 20
 
 IST = ZoneInfo("Asia/Kolkata")
-BINANCE_URL = "https://data-api.binance.vision/api/v3/klines"
-
 app = Flask(__name__)
 
+ACTIVE_SYMBOLS = []
 STATUS = {
-    "mode": "1H Confirm (4H/D/W FVG Touch + Color Change → Next 1H Green/Red Close)",
+    "mode": "NSE F&O Stocks Only — 1H Confirm (4H/D/W FVG Touch + Color Change → Next 1H Green/Red Close)",
     "started_at": datetime.now(IST).strftime("%d-%b %I:%M:%S %p IST"),
     "last_scan": "Starting...",
+    "symbols_source": "Loading...",
     "symbols_monitored": 0,
     "untested_boxes": 0,
     "pending_confirmations": 0,
@@ -51,35 +57,20 @@ STATUS = {
 }
 
 
-# ================= ટાઇમ અને હેલ્પર્સ =================
+# ================= ટાઇમ અને F&O લિસ્ટ હેલ્પર્સ =================
 def is_nse_open():
     now = datetime.now(IST)
     if now.weekday() >= 5:
         return False
     mins = now.hour * 60 + now.minute
-    # 15:30 PM વાળી છેલ્લી NSE કેન્ડલ કવર કરવા 15:40 સુધી ચાલુ રાખ્યું છે
+    # 15:30 PM વાળી છેલ્લી NSE કેન્ડલ કવર કરવા 15:40 સુધી ચાલુ
     return (9 * 60 + 15) <= mins <= (15 * 60 + 40)
-
-
-def is_commodity_open():
-    now = datetime.now(IST)
-    if now.weekday() == 5 and now.hour >= 4:
-        return False
-    if now.weekday() == 6:
-        return False
-    return True
 
 
 def is_nse_close_window():
     now = datetime.now(IST)
-    # NSE 1H કેન્ડલ :15 પર અને છેલ્લી કેન્ડલ 15:30 IST પર ક્લોઝ થાય છે
+    # NSE 1H કેન્ડલ દર કલાકની :15 પર અને છેલ્લી 15:30 IST પર ક્લોઝ થાય છે
     return (15 <= now.minute <= 25) or (now.hour == 15 and 30 <= now.minute <= 40)
-
-
-def is_commodity_close_window():
-    now = datetime.now(IST)
-    # NY 1H કેન્ડલ IST મુજબ :30 પર ક્લોઝ થાય છે
-    return 30 <= now.minute <= 40
 
 
 def tf_label(tf):
@@ -94,21 +85,89 @@ def prune_alerted_ids(alerted_ids):
         del alerted_ids[k]
 
 
-def load_nse_symbols():
+def fetch_nse_fno_from_web():
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/csv,text/plain,*/*",
+        "Referer": "https://www.nseindia.com/",
+    }
+    r = requests.get(NSE_FNO_CSV_URL, headers=headers, timeout=20)
+    r.raise_for_status()
+
+    symbols = []
+    seen = set()
+    reader = csv.reader(io.StringIO(r.text))
+    for row in reader:
+        if len(row) < 3:
+            continue
+        sym = row[1].strip().upper()
+        if (
+            not sym
+            or sym == "SYMBOL"
+            or " " in sym
+            or sym in INDEX_SYMBOLS
+            or sym.startswith("NIFTY")
+        ):
+            continue
+        # ઓછામાં ઓછા એક મહિનામાં માન્ય લોટ સાઇઝ હોય તો જ એક્ટિવ F&O સ્ટોક ગણો
+        has_valid_lot = any(
+            cell.strip().replace(",", "").isdigit()
+            and int(cell.strip().replace(",", "")) > 0
+            for cell in row[2:]
+        )
+        if not has_valid_lot:
+            continue
+        ticker = f"{sym}.NS"
+        if ticker not in seen:
+            seen.add(ticker)
+            symbols.append(ticker)
+
+    if len(symbols) < 100:
+        raise ValueError(f"Unexpectedly small NSE F&O list: {len(symbols)}")
+
+    symbols.sort()
+    return symbols[:MAX_NSE_SYMBOLS] if MAX_NSE_SYMBOLS else symbols
+
+
+def load_nse_symbols_from_file():
     if not os.path.exists(NSE_STOCKS_FILE):
         return DEFAULT_NSE
     symbols = []
+    seen = set()
     with open(NSE_STOCKS_FILE, "r") as f:
         for line in f:
             s = line.strip().upper()
-            if not s or s.startswith("#") or s == "TATAMOTORS":
+            if not s or s.startswith("#") or s.startswith("^"):
                 continue
-            if not s.startswith("^") and not s.endswith(".NS"):
-                s = f"{s}.NS"
-            symbols.append(s)
+            base = s[:-3] if s.endswith(".NS") else s
+            if base in INDEX_SYMBOLS or base.startswith("NIFTY") or base == "TATAMOTORS":
+                continue
+            ticker = f"{base}.NS"
+            if ticker not in seen:
+                seen.add(ticker)
+                symbols.append(ticker)
     if not symbols:
         return DEFAULT_NSE
     return symbols[:MAX_NSE_SYMBOLS] if MAX_NSE_SYMBOLS else symbols
+
+
+def refresh_fno_symbols(current_symbols):
+    if AUTO_FETCH_NSE_FNO:
+        try:
+            web_syms = fetch_nse_fno_from_web()
+            STATUS["symbols_source"] = f"NSE Official CSV ({len(web_syms)} stocks)"
+            return web_syms
+        except Exception as e:
+            print(f"NSE CSV auto-fetch failed ({e}); using {NSE_STOCKS_FILE}", flush=True)
+
+    file_syms = load_nse_symbols_from_file()
+    if file_syms:
+        STATUS["symbols_source"] = f"{NSE_STOCKS_FILE} ({len(file_syms)} stocks)"
+        return file_syms
+    return current_symbols or DEFAULT_NSE
 
 
 def send_telegram(msg):
@@ -208,7 +267,6 @@ def evaluate_symbol_1h(symbol_key, display_name, candles_1h, tf_candles_map, las
     latest_close_ts = candles_1h[-1]["close_time"]
     prev_ts = last_closed_ts.get(symbol_key, 0)
 
-    # સ્ટાર્ટઅપ પર જૂના એલર્ટ એકસાથે ન આવે તે માટે ફક્ત બેઝલાઇન સેટ કરો
     if not allow_alert or prev_ts == 0:
         target_positions = set()
     else:
@@ -279,7 +337,6 @@ def evaluate_symbol_1h(symbol_key, display_name, candles_1h, tf_candles_map, las
                             f"    Zone: {z_bot:,.2f} - {z_top:,.2f}"
                         )
                     triggered_ids.append(box["id"])
-                # કન્ફર્મેશન કેન્ડલ ચેક થઈ ગયા પછી રીસેટ (ડોજી/ઊંધો કલર હોય તો કેન્સલ)
                 box["touch_pos"] = None
 
             # C) હાલની 1H કેન્ડલ ફ્રેશ FVG ને ટચ કરે તો કલર બદલાયો માની ટચ નોંધો
@@ -318,29 +375,7 @@ def evaluate_symbol_1h(symbol_key, display_name, candles_1h, tf_candles_map, las
     return alerts, latest_close_ts, untested_count, pending_count, triggered_ids
 
 
-# ================= ડેટા ફેચિંગ (Binance & yfinance) =================
-def fetch_binance(symbol, interval, limit=250):
-    r = requests.get(
-        BINANCE_URL,
-        params={"symbol": symbol, "interval": interval, "limit": limit},
-        timeout=15,
-    )
-    r.raise_for_status()
-    now_ms = int(time.time() * 1000)
-    out = []
-    for k in r.json():
-        if int(k[6]) < now_ms:  # ફક્ત ક્લોઝ થયેલી કેન્ડલ
-            out.append({
-                "open_time": int(k[0]),
-                "open": float(k[1]),
-                "high": float(k[2]),
-                "low": float(k[3]),
-                "close": float(k[4]),
-                "close_time": int(k[6]),
-            })
-    return out
-
-
+# ================= ડેટા ફેચિંગ (yfinance — NSE) =================
 def extract_df(data, ticker, is_single):
     if data is None or data.empty:
         return pd.DataFrame()
@@ -356,63 +391,55 @@ def extract_df(data, ticker, is_single):
     return df.dropna(subset=["Open", "High", "Low", "Close"])
 
 
-def resample_4h(df_1h, is_nse=False):
+def resample_4h_nse(df_1h):
     if df_1h is None or df_1h.empty:
         return pd.DataFrame()
     df = df_1h.copy()
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
-    if is_nse:
-        df.index = df.index.tz_convert(IST)
-        # NSE 4H: 09:15-13:15 અને 13:15-15:30 IST
-        res = df.resample("4h", origin="start_day", offset="1h15min").agg(
-            {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
-        )
-    else:
-        df.index = df.index.tz_convert("UTC")
-        res = df.resample("4h").agg(
-            {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
-        )
+    df.index = df.index.tz_convert(IST)
+    # NSE 4H: 09:15-13:15 અને 13:15-15:30 IST
+    res = df.resample("4h", origin="start_day", offset="1h15min").agg(
+        {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
+    )
     return res.dropna(subset=["Open", "High", "Low", "Close"])
 
 
-def df_to_candles(df, tf_minutes, is_dw=False, tz_name="UTC", is_nse=False):
+def df_to_candles_nse(df, tf_minutes, is_dw=False):
     if df is None or df.empty:
         return []
     now_ms = int(time.time() * 1000)
-    local_tz = ZoneInfo(tz_name)
-    now_local = datetime.now(local_tz)
-    today_local = now_local.date()
-    curr_week_start = today_local - timedelta(days=today_local.weekday())
-    nse_done_today = is_nse and ((now_local.hour * 60 + now_local.minute) >= (15 * 60 + 30))
+    now_ist = datetime.now(IST)
+    today_ist = now_ist.date()
+    curr_week_start = today_ist - timedelta(days=today_ist.weekday())
+    nse_done_today = (now_ist.hour * 60 + now_ist.minute) >= (15 * 60 + 30)
 
     idx = df.index
     if idx.tz is None:
-        idx = idx.tz_localize(local_tz)
+        idx = idx.tz_localize(IST)
     idx_utc = idx.tz_convert("UTC")
-    idx_local = idx_utc.tz_convert(local_tz)
+    idx_ist = idx_utc.tz_convert(IST)
 
     candles = []
     for i in range(len(df)):
         open_ms = int(idx_utc[i].timestamp() * 1000)
-        bar_local = idx_local[i]
+        bar_ist = idx_ist[i]
 
-        # NSE ની છેલ્લી 1H (15:15-15:30) અને 4H (13:15-15:30) કેન્ડલનો સાચો ક્લોઝ ટાઇમ
         dur_mins = tf_minutes
-        if is_nse and not is_dw:
-            if tf_minutes == 60 and bar_local.hour == 15 and bar_local.minute == 15:
+        if not is_dw:
+            if tf_minutes == 60 and bar_ist.hour == 15 and bar_ist.minute == 15:
                 dur_mins = 15
-            elif tf_minutes == 240 and bar_local.hour == 13 and bar_local.minute == 15:
+            elif tf_minutes == 240 and bar_ist.hour == 13 and bar_ist.minute == 15:
                 dur_mins = 135
 
         close_ms = open_ms + dur_mins * 60 * 1000 - 1
 
         if is_dw:
-            bar_date = bar_local.date()
+            bar_date = bar_ist.date()
             if tf_minutes == 1440:
-                if bar_date > today_local:
+                if bar_date > today_ist:
                     continue
-                if bar_date == today_local and not nse_done_today:
+                if bar_date == today_ist and not nse_done_today:
                     continue
             if tf_minutes == 10080 and bar_date >= curr_week_start:
                 continue
@@ -431,47 +458,9 @@ def df_to_candles(df, tf_minutes, is_dw=False, tz_name="UTC", is_nse=False):
     return candles
 
 
-def scan_crypto(last_closed_ts, alerted_ids, allow_alert):
-    alerts = []
-    pending_ts = {}
-    pending_ids = []
-    stats = {}
-
-    for sym in CRYPTO_SYMBOLS:
-        try:
-            c1h = fetch_binance(sym, "1h", limit=500)
-            tf_map = {tf: fetch_binance(sym, tf, limit=250) for tf in FVG_TFS}
-            sym_alerts, latest_ts, untested, pending, trig_ids = evaluate_symbol_1h(
-                sym, sym, c1h, tf_map, last_closed_ts, alerted_ids, allow_alert
-            )
-            if latest_ts is not None:
-                pending_ts[sym] = latest_ts
-                stats[sym] = (untested, pending)
-            alerts.extend(sym_alerts)
-            pending_ids.extend(trig_ids)
-        except Exception as e:
-            print(f"Crypto error {sym}: {e}", flush=True)
-
-    if alerts:
-        msg = "🪙 <b>CRYPTO 1H FVG CONFIRM ALERT</b>\n\n" + "\n\n".join(alerts)
-        if send_telegram(msg):
-            STATUS["alerts_sent"] += len(alerts)
-            for k, v in pending_ts.items():
-                last_closed_ts[k] = v
-            now_sec = int(time.time())
-            for bid in pending_ids:
-                alerted_ids[bid] = now_sec
-    else:
-        for k, v in pending_ts.items():
-            last_closed_ts[k] = v
-
-    return stats
-
-
-def scan_yf_group(tickers, name_map, is_nse, header, htf_cache, last_closed_ts, alerted_ids, allow_alert):
+def scan_nse_fno(tickers, htf_cache, last_closed_ts, alerted_ids, allow_alert):
     if not tickers:
         return {}
-    tz_name = "Asia/Kolkata" if is_nse else "America/New_York"
     alerts = []
     pending_ts = {}
     pending_ids = []
@@ -483,13 +472,15 @@ def scan_yf_group(tickers, name_map, is_nse, header, htf_cache, last_closed_ts, 
         is_single = len(batch) == 1
         need_dw = [
             t for t in batch
-            if (t not in htf_cache) or (now - htf_cache[t]["fetched_at"] >= REFRESH_DW_MINUTES * 60)
+            if (t not in htf_cache) or (now - htf_cache[t]["fetched_at"] >= REFRESH_DW_HOURS * 3600)
         ]
 
+        d1h = d1d = d1w = None
         try:
             d1h = yf.download(batch, period="60d", interval="1h", group_by="ticker", progress=False, auto_adjust=False)
-            d1d = yf.download(need_dw, period="1y", interval="1d", group_by="ticker", progress=False, auto_adjust=False) if need_dw else None
-            d1w = yf.download(need_dw, period="3y", interval="1wk", group_by="ticker", progress=False, auto_adjust=False) if need_dw else None
+            if need_dw:
+                d1d = yf.download(need_dw, period="1y", interval="1d", group_by="ticker", progress=False, auto_adjust=False)
+                d1w = yf.download(need_dw, period="3y", interval="1wk", group_by="ticker", progress=False, auto_adjust=False)
         except Exception as e:
             print(f"YF batch error: {e}", flush=True)
             continue
@@ -499,8 +490,8 @@ def scan_yf_group(tickers, name_map, is_nse, header, htf_cache, last_closed_ts, 
         for t in batch:
             try:
                 if t in need_dw:
-                    c1d = df_to_candles(extract_df(d1d, t, is_single_dw), 1440, True, tz_name, is_nse=is_nse)
-                    c1w = df_to_candles(extract_df(d1w, t, is_single_dw), 10080, True, tz_name, is_nse=is_nse)
+                    c1d = df_to_candles_nse(extract_df(d1d, t, is_single_dw), 1440, is_dw=True)
+                    c1w = df_to_candles_nse(extract_df(d1w, t, is_single_dw), 10080, is_dw=True)
                     prev = htf_cache.get(t, {})
                     htf_cache[t] = {
                         "1d": c1d if c1d else prev.get("1d", []),
@@ -509,18 +500,18 @@ def scan_yf_group(tickers, name_map, is_nse, header, htf_cache, last_closed_ts, 
                     }
 
                 df1h = extract_df(d1h, t, is_single)
-                c1h = df_to_candles(df1h, 60, False, tz_name, is_nse=is_nse)
+                c1h = df_to_candles_nse(df1h, 60, is_dw=False)
                 if len(c1h) < 5:
                     continue
 
                 cached_dw = htf_cache.get(t, {})
                 tf_map = {
-                    "4h": df_to_candles(resample_4h(df1h, is_nse), 240, False, tz_name, is_nse=is_nse),
+                    "4h": df_to_candles_nse(resample_4h_nse(df1h), 240, is_dw=False),
                     "1d": cached_dw.get("1d", []),
                     "1w": cached_dw.get("1w", []),
                 }
 
-                label = name_map.get(t, t.replace(".NS", ""))
+                label = t.replace(".NS", "")
                 sym_alerts, latest_ts, untested, pending, trig_ids = evaluate_symbol_1h(
                     t, label, c1h, tf_map, last_closed_ts, alerted_ids, allow_alert
                 )
@@ -532,10 +523,12 @@ def scan_yf_group(tickers, name_map, is_nse, header, htf_cache, last_closed_ts, 
             except Exception as e:
                 print(f"Ticker error {t}: {e}", flush=True)
 
+        del d1h, d1d, d1w
         gc.collect()
+        time.sleep(0.5)  # Yahoo Finance રેટ-લિમિટથી બચવા હળવો ગેપ
 
     if alerts:
-        msg = f"{header}\n\n" + "\n\n".join(alerts)
+        msg = "📈 <b>NSE F&amp;O 1H FVG CONFIRM ALERT</b>\n\n" + "\n\n".join(alerts)
         if send_telegram(msg):
             STATUS["alerts_sent"] += len(alerts)
             for k, v in pending_ts.items():
@@ -550,83 +543,53 @@ def scan_yf_group(tickers, name_map, is_nse, header, htf_cache, last_closed_ts, 
     return stats
 
 
-def update_status_totals(sym_stats):
-    STATUS["symbols_monitored"] = len(sym_stats)
-    STATUS["untested_boxes"] = sum(v[0] for v in sym_stats.values())
-    STATUS["pending_confirmations"] = sum(v[1] for v in sym_stats.values())
-    STATUS["last_scan"] = datetime.now(IST).strftime("%d-%b %I:%M:%S %p IST")
-
-
 def scanner_loop():
+    global ACTIVE_SYMBOLS
     alerted_ids = {}
     last_closed_ts = {}
     htf_cache = {}
     sym_stats = {}
 
-    last_comm_scan = 0
-    last_nse_scan = 0
+    last_list_refresh = 0
+    last_scan_time = 0
     startup_done = False
 
     while True:
         try:
             now = time.time()
-            allow_alert = startup_done
 
-            # 1. Crypto (24x7)
-            sym_stats.update(scan_crypto(last_closed_ts, alerted_ids, allow_alert))
+            # દર 24 કલાકે NSE F&O લિસ્ટ રિફ્રેશ કરો
+            if (not ACTIVE_SYMBOLS) or (now - last_list_refresh >= REFRESH_FNO_LIST_HOURS * 3600):
+                ACTIVE_SYMBOLS = refresh_fno_symbols(ACTIVE_SYMBOLS)
+                last_list_refresh = now
+                STATUS["symbols_monitored"] = len(ACTIVE_SYMBOLS)
 
-            # 2. Gold & Crude Oil (NY 1H close :30 IST)
-            if is_commodity_open() and (
-                not startup_done
-                or is_commodity_close_window()
-                or (now - last_comm_scan >= YF_FALLBACK_SECONDS)
-            ):
-                sym_stats.update(
-                    scan_yf_group(
-                        list(COMMODITY_SYMBOLS.keys()),
-                        COMMODITY_SYMBOLS,
-                        False,
-                        "🛢️ <b>GOLD / CRUDE 1H FVG CONFIRM ALERT</b>",
-                        htf_cache,
-                        last_closed_ts,
-                        alerted_ids,
-                        allow_alert,
+            nse_open = is_nse_open()
+            cooldown = CLOSE_WINDOW_COOLDOWN if is_nse_close_window() else OFF_WINDOW_COOLDOWN
+            should_scan = (not startup_done) or (nse_open and (now - last_scan_time >= cooldown))
+
+            if should_scan:
+                sym_stats = scan_nse_fno(
+                    ACTIVE_SYMBOLS, htf_cache, last_closed_ts, alerted_ids, allow_alert=startup_done
+                )
+                last_scan_time = time.time()
+                prune_alerted_ids(alerted_ids)
+
+                STATUS["symbols_monitored"] = len(ACTIVE_SYMBOLS)
+                STATUS["untested_boxes"] = sum(v[0] for v in sym_stats.values())
+                STATUS["pending_confirmations"] = sum(v[1] for v in sym_stats.values())
+                STATUS["last_scan"] = datetime.now(IST).strftime("%d-%b %I:%M:%S %p IST")
+
+                if not startup_done:
+                    startup_done = True
+                    send_telegram(
+                        f"✅ <b>NSE F&amp;O 1H FVG Bot ચાલુ થઈ ગયું!</b>\n"
+                        f"Condition: 4H / D / W FVG Touch + Color Change → Next 1H Green/Red Close\n"
+                        f"List: {STATUS['symbols_source']}\n"
+                        f"Untested FVG: {STATUS['untested_boxes']} | Waiting Next 1H: {STATUS['pending_confirmations']}"
                     )
-                )
-                last_comm_scan = now
-
-            # 3. NSE F&O Shares (NSE 1H close :15 IST અને 15:30 IST)
-            if is_nse_open() and (
-                not startup_done
-                or is_nse_close_window()
-                or (now - last_nse_scan >= YF_FALLBACK_SECONDS)
-            ):
-                nse_names = {"^NSEI": "NIFTY 50", "^NSEBANK": "BANK NIFTY"}
-                sym_stats.update(
-                    scan_yf_group(
-                        load_nse_symbols(),
-                        nse_names,
-                        True,
-                        "📈 <b>NSE 1H FVG CONFIRM ALERT</b>",
-                        htf_cache,
-                        last_closed_ts,
-                        alerted_ids,
-                        allow_alert,
-                    )
-                )
-                last_nse_scan = now
-
-            prune_alerted_ids(alerted_ids)
-            update_status_totals(sym_stats)
-
-            if not startup_done:
-                startup_done = True
-                send_telegram(
-                    f"✅ <b>Render 1H FVG Confirmation Bot ચાલુ થઈ ગયું!</b>\n"
-                    f"Condition: 4H / D / W FVG Touch + Color Change → Next 1H Green/Red Close\n"
-                    f"Symbols: {STATUS['symbols_monitored']} | Untested: {STATUS['untested_boxes']} | "
-                    f"Waiting Next 1H: {STATUS['pending_confirmations']}"
-                )
+            elif not nse_open:
+                STATUS["last_scan"] = f"NSE Closed ({datetime.now(IST).strftime('%d-%b %I:%M %p IST')})"
         except Exception as e:
             print(f"Loop error: {e}", flush=True)
 
@@ -644,13 +607,21 @@ def health():
     return "OK", 200
 
 
+@app.route("/symbols")
+def list_symbols():
+    return jsonify({
+        "source": STATUS["symbols_source"],
+        "count": len(ACTIVE_SYMBOLS),
+        "symbols": [s.replace(".NS", "") for s in ACTIVE_SYMBOLS],
+    }), 200
+
+
 @app.route("/test")
 def test_alert():
     ok = send_telegram(
-        f"✅ <b>Render 1H FVG ટેસ્ટ સફળ!</b>\n"
-        f"Mode: 4H/D/W FVG → Next 1H Green/Red Close\n"
-        f"Symbols: {STATUS['symbols_monitored']} | Untested: {STATUS['untested_boxes']}\n"
-        f"Waiting Next 1H: {STATUS['pending_confirmations']}\n"
+        f"✅ <b>NSE F&amp;O 1H FVG ટેસ્ટ સફળ!</b>\n"
+        f"List: {STATUS['symbols_source']}\n"
+        f"Untested FVG: {STATUS['untested_boxes']} | Waiting Next 1H: {STATUS['pending_confirmations']}\n"
         f"Last Scan: {STATUS['last_scan']}"
     )
     return jsonify({"telegram_sent": ok, **STATUS}), 200
