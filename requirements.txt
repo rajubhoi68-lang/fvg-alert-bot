@@ -1,6 +1,6 @@
 flask
 gunicorn
-requests
 yfinance
 pandas
-tzdata
+numpy
+requests
