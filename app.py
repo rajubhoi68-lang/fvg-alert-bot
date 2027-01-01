@@ -44,15 +44,30 @@ logger = logging.getLogger("SwastikaFVGBot")
 
 app = Flask(__name__)
 
+try:
+    import curl_cffi  # noqa: F401
+    HAS_CURL_CFFI = True
+except Exception:
+    HAS_CURL_CFFI = False
+
 # Live Bot Status (for /status endpoint)
 bot_status = {
     "strategy": "NSE F&O 1H Swastika BUY + 4H/D/W FVG Touch (Color Change)",
     "running": False,
+    "stage": "starting",
+    "last_heartbeat": None,
     "last_scan_start": None,
     "last_scan_end": None,
     "last_scan_duration_sec": 0,
     "fno_symbols_count": 0,
+    "nse_source": None,
     "daily_cache_count": 0,
+    "yfinance_version": getattr(yf, "__version__", "unknown"),
+    "curl_cffi_available": HAS_CURL_CFFI,
+    "scan_interval_sec": SCAN_INTERVAL_SEC,
+    "batch_size": BATCH_SIZE,
+    "last_1h_ok_batches": 0,
+    "last_1h_empty_batches": 0,
     "alerts_sent_today": 0,
     "recent_alerts": [],
     "last_error": None,
@@ -66,6 +81,11 @@ cached_fno_date = None
 # Daily (1D) cache: દિવસમાં એક જ વાર ડાઉનલોડ થાય
 cached_daily_dfs = {}
 cached_daily_date = None
+
+
+def set_stage(stage: str):
+    bot_status["stage"] = stage
+    bot_status["last_heartbeat"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
 # Fallback NSE F&O List (જો NSE વેબસાઇટ Render IP બ્લોક કરે તો કામ લાગશે)
 FALLBACK_FNO_SYMBOLS = [
@@ -136,28 +156,64 @@ def is_nse_market_open() -> bool:
 # ============================================================================
 # 3. FETCH OFFICIAL NSE F&O STOCK LIST (DAILY CACHED)
 # ============================================================================
+def _fetch_nse_csv_text(timeout_sec: float = 12.0) -> str | None:
+    """Hard wall-clock bounded fetch so DNS/tarpit hangs can never freeze the scanner."""
+    result = {"text": None, "error": None}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "Referer": "https://www.nseindia.com/",
+        "Connection": "close",
+    }
+
+    def _worker():
+        try:
+            url = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
+            deadline = time.monotonic() + timeout_sec
+            with requests.get(url, headers=headers, timeout=(4, 8), stream=True) as resp:
+                if resp.status_code != 200:
+                    result["error"] = f"HTTP {resp.status_code}"
+                    return
+                chunks = []
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if time.monotonic() > deadline:
+                        result["error"] = "CSV read deadline exceeded"
+                        return
+                    if chunk:
+                        chunks.append(chunk)
+                result["text"] = b"".join(chunks).decode("utf-8", errors="replace")
+        except Exception as e:
+            result["error"] = str(e)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=timeout_sec)
+    if t.is_alive():
+        logger.warning("NSE F&O CSV fetch timed out after %.0fs; using fallback list.", timeout_sec)
+        return None
+    if result["error"]:
+        logger.warning("NSE F&O CSV fetch failed (%s); using fallback list.", result["error"])
+        return None
+    return result["text"]
+
+
 def get_nse_fno_symbols() -> list[str]:
     global cached_fno_symbols, cached_fno_date
     today = datetime.now(IST).date()
     if cached_fno_symbols and cached_fno_date == today:
         return cached_fno_symbols
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "*/*",
-        "Referer": "https://www.nseindia.com/",
-    }
+    set_stage("fetching_nse_symbols")
     symbols = set()
     index_exclude = {
         "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY",
         "NIFTYNXT50", "NIFTYFPI", "SYMBOL",
     }
 
-    try:
-        url = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
-        resp = requests.get(url, headers=headers, timeout=15)
-        if resp.status_code == 200 and resp.text:
-            df_lots = pd.read_csv(io.StringIO(resp.text))
+    csv_text = _fetch_nse_csv_text(timeout_sec=12.0)
+    if csv_text:
+        try:
+            df_lots = pd.read_csv(io.StringIO(csv_text))
             for col in df_lots.columns:
                 if "SYMBOL" in col.upper():
                     for val in df_lots[col].dropna().astype(str):
@@ -170,16 +226,19 @@ def get_nse_fno_symbols() -> list[str]:
                         ):
                             symbols.add(sym)
                     break
-    except Exception as e:
-        logger.warning("NSE F&O CSV fetch failed (%s); using fallback list.", e)
+        except Exception as e:
+            logger.warning("NSE F&O CSV parse failed (%s); using fallback list.", e)
 
     if len(symbols) < 50:
         symbols = set(FALLBACK_FNO_SYMBOLS)
+        bot_status["nse_source"] = "fallback"
+    else:
+        bot_status["nse_source"] = "nse_csv"
 
     cached_fno_symbols = sorted(symbols)
     cached_fno_date = today
     bot_status["fno_symbols_count"] = len(cached_fno_symbols)
-    logger.info("Loaded %d NSE F&O symbols.", len(cached_fno_symbols))
+    logger.info("Loaded %d NSE F&O symbols (source=%s).", len(cached_fno_symbols), bot_status["nse_source"])
     return cached_fno_symbols
 
 
@@ -404,6 +463,27 @@ def extract_ticker_df(raw_data: pd.DataFrame, ticker: str, batch_len: int) -> pd
     return pd.DataFrame()
 
 
+def safe_yf_download(wall_timeout_sec: float = 45.0, **kwargs):
+    """Run yf.download with a hard wall-clock timeout so network/TLS hangs cannot freeze the scanner."""
+    result = {"df": None, "error": None}
+    kwargs.setdefault("timeout", 20)
+
+    def _worker():
+        try:
+            result["df"] = yf.download(**kwargs)
+        except Exception as e:
+            result["error"] = e
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=wall_timeout_sec)
+    if t.is_alive():
+        raise TimeoutError(f"yf.download timed out after {wall_timeout_sec:.0f}s")
+    if result["error"] is not None:
+        raise result["error"]
+    return result["df"]
+
+
 def ensure_daily_cache(tickers: list[str]):
     """Download 1y Daily data only ONCE per day (saves 50% Yahoo requests & RAM)."""
     global cached_daily_dfs, cached_daily_date
@@ -420,8 +500,10 @@ def ensure_daily_cache(tickers: list[str]):
         batch = [t for t in tickers[idx : idx + BATCH_SIZE] if t not in cached_daily_dfs]
         if not batch:
             continue
+        set_stage(f"refreshing_daily_cache {idx}/{len(tickers)}")
         try:
-            raw_1d = yf.download(
+            raw_1d = safe_yf_download(
+                wall_timeout_sec=45.0,
                 tickers=batch,
                 period="1y",
                 interval="1d",
@@ -447,6 +529,12 @@ def ensure_daily_cache(tickers: list[str]):
                 )
                 if not df_d.empty:
                     cached_daily_dfs[ticker] = df_d
+            bot_status["daily_cache_count"] = len(cached_daily_dfs)
+            del raw_1d
+        except TimeoutError as e:
+            logger.error("yfinance 1D batch timeout: %s", e)
+            bot_status["last_error"] = str(e)
+            break
         except Exception as e:
             logger.error("yfinance 1D batch download error: %s", e)
             bot_status["last_error"] = str(e)
@@ -466,7 +554,8 @@ def get_daily_df_for_ticker(ticker: str) -> pd.DataFrame:
         return df_d
     # Lazy fallback: જો cache માં miss થયું હોય અને 1H BUY હોય તો જ fetch કરો
     try:
-        raw_1d = yf.download(
+        raw_1d = safe_yf_download(
+            wall_timeout_sec=25.0,
             tickers=ticker,
             period="1y",
             interval="1d",
@@ -494,11 +583,15 @@ def run_scan_cycle():
         last_alert_reset_date = now_ist.date()
 
     if not is_nse_market_open():
+        set_stage("market_closed")
         return
 
     t_start = time.time()
     bot_status["last_scan_start"] = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
     bot_status["last_error"] = None
+    bot_status["last_1h_ok_batches"] = 0
+    bot_status["last_1h_empty_batches"] = 0
+    set_stage("starting_scan")
 
     symbols = get_nse_fno_symbols()
     tickers = [f"{s}.NS" for s in symbols]
@@ -509,8 +602,10 @@ def run_scan_cycle():
     empty_streak = 0
     for idx in range(0, len(tickers), BATCH_SIZE):
         batch = tickers[idx : idx + BATCH_SIZE]
+        set_stage(f"scanning_1h {idx}/{len(tickers)}")
         try:
-            raw_1h = yf.download(
+            raw_1h = safe_yf_download(
+                wall_timeout_sec=45.0,
                 tickers=batch,
                 period="90d",
                 interval="1h",
@@ -521,6 +616,7 @@ def run_scan_cycle():
             )
             if raw_1h is None or raw_1h.empty:
                 empty_streak += 1
+                bot_status["last_1h_empty_batches"] += 1
                 msg = f"Empty 1H batch response ({empty_streak}) - possible Yahoo rate-limit"
                 logger.warning(msg)
                 bot_status["last_error"] = msg
@@ -530,6 +626,11 @@ def run_scan_cycle():
                 time.sleep(15)
                 continue
             empty_streak = 0
+            bot_status["last_1h_ok_batches"] += 1
+        except TimeoutError as e:
+            logger.error("yfinance 1H batch timeout: %s", e)
+            bot_status["last_error"] = str(e)
+            break
         except Exception as e:
             logger.error("yfinance 1H batch download error: %s", e)
             bot_status["last_error"] = str(e)
@@ -604,21 +705,26 @@ def run_scan_cycle():
             except Exception as e:
                 logger.debug("Error processing %s: %s", symbol, e)
 
+        del raw_1h
         time.sleep(BATCH_DELAY_SEC)
 
     bot_status["last_scan_end"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     bot_status["last_scan_duration_sec"] = round(time.time() - t_start, 1)
+    set_stage("scan_complete")
 
 
 def scanner_worker():
     bot_status["running"] = True
-    logger.info("Swastika + FVG Scanner thread started.")
+    set_stage("thread_started")
+    logger.info("Swastika + FVG Scanner thread started (yfinance=%s, curl_cffi=%s).", bot_status["yfinance_version"], HAS_CURL_CFFI)
     while True:
         try:
             run_scan_cycle()
         except Exception as e:
             logger.exception("Unhandled error in scanner loop: %s", e)
             bot_status["last_error"] = str(e)
+        if bot_status["stage"] != "market_closed":
+            set_stage("sleeping")
         time.sleep(SCAN_INTERVAL_SEC)
 
 
