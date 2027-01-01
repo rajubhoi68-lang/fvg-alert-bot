@@ -1,6 +1,7 @@
 flask
 gunicorn
-yfinance
+yfinance>=1.8.0
+curl_cffi>=0.17
 pandas
 numpy
 requests
