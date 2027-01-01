@@ -18,9 +18,11 @@ from flask import Flask, jsonify
 # ============================================================================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-SCAN_INTERVAL_SEC  = int(os.getenv("SCAN_INTERVAL_SEC", "90"))   # દર 90 સેકન્ડે સ્કેન
-BATCH_SIZE         = int(os.getenv("BATCH_SIZE", "25"))          # Render RAM બચાવવા બેચ સાઈઝ
-FORCE_SCAN         = os.getenv("FORCE_SCAN", "false").lower() == "true"  # ટેસ્ટિંગ માટે true કરી શકાય
+SCAN_INTERVAL_SEC  = int(os.getenv("SCAN_INTERVAL_SEC", "300"))  # દર 5 મિનિટે સ્કેન (429 બચાવવા)
+BATCH_SIZE         = int(os.getenv("BATCH_SIZE", "20"))          # Render RAM બચાવવા બેચ સાઈઝ
+BATCH_DELAY_SEC    = float(os.getenv("BATCH_DELAY_SEC", "2.5"))  # દરેક બેચ વચ્ચે delay
+YF_THREADS         = int(os.getenv("YF_THREADS", "4"))           # yfinance>=1.8.0 thread cap
+FORCE_SCAN         = os.getenv("FORCE_SCAN", "false").lower() == "true"
 
 # Swastika Signal V1 (1H) Exact Parameters
 MAIN_ATR_LEN   = 30
@@ -50,6 +52,7 @@ bot_status = {
     "last_scan_end": None,
     "last_scan_duration_sec": 0,
     "fno_symbols_count": 0,
+    "daily_cache_count": 0,
     "alerts_sent_today": 0,
     "recent_alerts": [],
     "last_error": None,
@@ -59,6 +62,10 @@ alerted_fvgs = set()
 last_alert_reset_date = None
 cached_fno_symbols = []
 cached_fno_date = None
+
+# Daily (1D) cache: દિવસમાં એક જ વાર ડાઉનલોડ થાય
+cached_daily_dfs = {}
+cached_daily_date = None
 
 # Fallback NSE F&O List (જો NSE વેબસાઇટ Render IP બ્લોક કરે તો કામ લાગશે)
 FALLBACK_FNO_SYMBOLS = [
@@ -141,7 +148,10 @@ def get_nse_fno_symbols() -> list[str]:
         "Referer": "https://www.nseindia.com/",
     }
     symbols = set()
-    index_exclude = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SYMBOL"}
+    index_exclude = {
+        "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY",
+        "NIFTYNXT50", "NIFTYFPI", "SYMBOL",
+    }
 
     try:
         url = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
@@ -152,7 +162,12 @@ def get_nse_fno_symbols() -> list[str]:
                 if "SYMBOL" in col.upper():
                     for val in df_lots[col].dropna().astype(str):
                         sym = val.strip().upper()
-                        if sym and sym not in index_exclude and sym.replace("&", "").replace("-", "").isalnum():
+                        if (
+                            sym
+                            and sym not in index_exclude
+                            and not sym.startswith("NIFTY")
+                            and sym.replace("&", "").replace("-", "").isalnum()
+                        ):
                             symbols.add(sym)
                     break
     except Exception as e:
@@ -184,11 +199,6 @@ def calc_wilder_rma(values: np.ndarray, length: int) -> np.ndarray:
 
 
 def calc_swastika_main(df: pd.DataFrame):
-    """
-    Exact Python port of Pine Script f_calcMain:
-    Close-Anchored Supertrend (ATR 30 RMA, Factor 6.0) + SMA 100 (50/50 blend).
-    Returns: (latest_dir, prev_dir, latest_main_line)
-    """
     if df is None or len(df) < max(MAIN_ATR_LEN, MAIN_MA_LEN) + 5:
         return None, None, None
 
@@ -197,7 +207,6 @@ def calc_swastika_main(df: pd.DataFrame):
     close = df["Close"].to_numpy(dtype=float)
     n     = len(close)
 
-    # True Range (ta.tr(true))
     tr = np.empty(n, dtype=float)
     tr[0] = high[0] - low[0]
     for i in range(1, n):
@@ -265,17 +274,9 @@ def normalize_ist_index(df: pd.DataFrame, is_daily: bool = False) -> pd.DataFram
 
 
 def build_nse_4h_from_1h(df_1h: pd.DataFrame) -> pd.DataFrame:
-    """
-    Matches TradingView NSE 4H Candles:
-    Session 1: 09:15 to 13:15 (Close at 13:15)
-    Session 2: 13:15 to 15:30 (Close at 15:30)
-    Index stores the candle CLOSE time so confirmation checks are exact.
-    """
     if df_1h.empty:
         return pd.DataFrame()
     temp = df_1h.copy()
-    # 09:15, 10:15, 11:15, 12:15 -> block 0 (closes 13:15)
-    # 13:15, 14:15, 15:15        -> block 1 (closes 15:30)
     block_close = [
         ts.normalize() + pd.Timedelta(hours=13, minutes=15)
         if ts.hour < 13
@@ -301,7 +302,6 @@ def build_weekly_from_daily(df_d: pd.DataFrame) -> pd.DataFrame:
         Low=("Low", "min"),
         Close=("Close", "last"),
     ).dropna()
-    # Confirmation at Friday 15:30 IST
     df_w.index = df_w.index.normalize() + pd.Timedelta(hours=15, minutes=30)
     return df_w
 
@@ -312,24 +312,16 @@ def find_newly_touched_bullish_fvgs(
     df_d: pd.DataFrame,
     df_1h: pd.DataFrame,
 ) -> list[dict]:
-    """
-    Detects Bullish FVGs on confirmed HTF candles (low > high[2]),
-    replays historical mitigation (broken / already tested),
-    and returns ONLY untested Bullish FVGs that JUST got touched
-    on the current live 1H candle (Color change: Green -> Gray) without breaking bottom.
-    """
     if df_htf is None or len(df_htf) < 4 or df_1h is None or len(df_1h) < 2:
         return []
 
     now_ist = datetime.now(IST)
     cutoff_time = now_ist - timedelta(days=MAX_FVG_LOOKBACK_DAYS)
 
-    # Keep only CONFIRMED (already closed) HTF candles
     df_confirmed = df_htf[df_htf.index <= now_ist]
     if len(df_confirmed) < 3:
         return []
 
-    # Exclude currently forming candle if its close time hasn't passed yet
     htf_highs = df_confirmed["High"].to_numpy(dtype=float)
     htf_lows  = df_confirmed["Low"].to_numpy(dtype=float)
     htf_times = df_confirmed.index
@@ -348,7 +340,6 @@ def find_newly_touched_bullish_fvgs(
         if confirm_ts < cutoff_time or confirm_ts >= curr_1h_time:
             continue
 
-        # Bullish FVG: low[i] > high[i-2]
         fvg_top    = float(htf_lows[i])
         fvg_bottom = float(htf_highs[i - 2])
         if fvg_top <= fvg_bottom:
@@ -357,7 +348,6 @@ def find_newly_touched_bullish_fvgs(
         broken = False
         already_tested = False
 
-        # Step A: Replay Daily bars if FVG formed before our 1H history window
         if df_d is not None and not df_d.empty and confirm_ts < first_1h_time:
             pre_d = df_d[(df_d.index > confirm_ts) & (df_d.index < first_1h_time)]
             if not pre_d.empty:
@@ -370,7 +360,6 @@ def find_newly_touched_bullish_fvgs(
         if broken or already_tested:
             continue
 
-        # Step B: Replay historical 1H bars before current live 1H candle
         if not hist_1h.empty:
             post_1h = hist_1h[hist_1h.index >= confirm_ts]
             if not post_1h.empty:
@@ -383,8 +372,6 @@ def find_newly_touched_bullish_fvgs(
         if broken or already_tested:
             continue
 
-        # Step C: Check CURRENT live 1H candle -> Instant Touch & Color Change!
-        # Condition: low < top (touched & color turns Gray) AND low >= bottom (still valid, not broken)
         if curr_1h_low < fvg_top and curr_1h_low >= fvg_bottom:
             newly_touched.append({
                 "tf": tf_label,
@@ -400,7 +387,7 @@ def find_newly_touched_bullish_fvgs(
 
 
 # ============================================================================
-# 6. BATCH SCANNER LOOP
+# 6. DAILY CACHE & BATCH SCANNER LOOP
 # ============================================================================
 def extract_ticker_df(raw_data: pd.DataFrame, ticker: str, batch_len: int) -> pd.DataFrame:
     if raw_data is None or raw_data.empty:
@@ -417,11 +404,90 @@ def extract_ticker_df(raw_data: pd.DataFrame, ticker: str, batch_len: int) -> pd
     return pd.DataFrame()
 
 
+def ensure_daily_cache(tickers: list[str]):
+    """Download 1y Daily data only ONCE per day (saves 50% Yahoo requests & RAM)."""
+    global cached_daily_dfs, cached_daily_date
+    today = datetime.now(IST).date()
+    if cached_daily_date == today and len(cached_daily_dfs) >= len(tickers) * 0.7:
+        return
+
+    logger.info("Refreshing daily (1D) cache for %d symbols...", len(tickers))
+    if cached_daily_date != today:
+        cached_daily_dfs = {}
+
+    empty_streak = 0
+    for idx in range(0, len(tickers), BATCH_SIZE):
+        batch = [t for t in tickers[idx : idx + BATCH_SIZE] if t not in cached_daily_dfs]
+        if not batch:
+            continue
+        try:
+            raw_1d = yf.download(
+                tickers=batch,
+                period="1y",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=False,
+                progress=False,
+                threads=YF_THREADS,
+            )
+            if raw_1d is None or raw_1d.empty:
+                empty_streak += 1
+                logger.warning("Empty 1D batch response (possible rate-limit).")
+                if empty_streak >= 2:
+                    logger.warning("Stopping 1D cache refresh early to avoid rate-limit.")
+                    break
+                time.sleep(10)
+                continue
+
+            empty_streak = 0
+            for ticker in batch:
+                df_d = normalize_ist_index(
+                    extract_ticker_df(raw_1d, ticker, len(batch)),
+                    is_daily=True,
+                )
+                if not df_d.empty:
+                    cached_daily_dfs[ticker] = df_d
+        except Exception as e:
+            logger.error("yfinance 1D batch download error: %s", e)
+            bot_status["last_error"] = str(e)
+            time.sleep(5)
+
+        time.sleep(BATCH_DELAY_SEC)
+
+    if len(cached_daily_dfs) > 0:
+        cached_daily_date = today
+    bot_status["daily_cache_count"] = len(cached_daily_dfs)
+    logger.info("Daily cache ready: %d/%d symbols.", len(cached_daily_dfs), len(tickers))
+
+
+def get_daily_df_for_ticker(ticker: str) -> pd.DataFrame:
+    df_d = cached_daily_dfs.get(ticker)
+    if df_d is not None and not df_d.empty:
+        return df_d
+    # Lazy fallback: જો cache માં miss થયું હોય અને 1H BUY હોય તો જ fetch કરો
+    try:
+        raw_1d = yf.download(
+            tickers=ticker,
+            period="1y",
+            interval="1d",
+            auto_adjust=False,
+            progress=False,
+            threads=1,
+        )
+        df_d = normalize_ist_index(extract_ticker_df(raw_1d, ticker, 1), is_daily=True)
+        if not df_d.empty:
+            cached_daily_dfs[ticker] = df_d
+            bot_status["daily_cache_count"] = len(cached_daily_dfs)
+        return df_d
+    except Exception as e:
+        logger.debug("Lazy 1D fetch failed for %s: %s", ticker, e)
+        return pd.DataFrame()
+
+
 def run_scan_cycle():
     global last_alert_reset_date
     now_ist = datetime.now(IST)
 
-    # Reset daily alert counter at new day
     if last_alert_reset_date != now_ist.date():
         bot_status["alerts_sent_today"] = 0
         bot_status["recent_alerts"] = []
@@ -437,6 +503,10 @@ def run_scan_cycle():
     symbols = get_nse_fno_symbols()
     tickers = [f"{s}.NS" for s in symbols]
 
+    # 1D data દિવસમાં એક જ વાર cache કરો
+    ensure_daily_cache(tickers)
+
+    empty_streak = 0
     for idx in range(0, len(tickers), BATCH_SIZE):
         batch = tickers[idx : idx + BATCH_SIZE]
         try:
@@ -447,20 +517,23 @@ def run_scan_cycle():
                 group_by="ticker",
                 auto_adjust=False,
                 progress=False,
-                threads=True,
+                threads=YF_THREADS,
             )
-            raw_1d = yf.download(
-                tickers=batch,
-                period="1y",
-                interval="1d",
-                group_by="ticker",
-                auto_adjust=False,
-                progress=False,
-                threads=True,
-            )
+            if raw_1h is None or raw_1h.empty:
+                empty_streak += 1
+                msg = f"Empty 1H batch response ({empty_streak}) - possible Yahoo rate-limit"
+                logger.warning(msg)
+                bot_status["last_error"] = msg
+                if empty_streak >= 2:
+                    logger.warning("Aborting current scan cycle to let Yahoo rate-limit cool down.")
+                    break
+                time.sleep(15)
+                continue
+            empty_streak = 0
         except Exception as e:
-            logger.error("yfinance batch download error: %s", e)
+            logger.error("yfinance 1H batch download error: %s", e)
             bot_status["last_error"] = str(e)
+            time.sleep(10)
             continue
 
         for ticker in batch:
@@ -475,7 +548,7 @@ def run_scan_cycle():
                 if sw_dir != 1:
                     continue
 
-                df_d  = normalize_ist_index(extract_ticker_df(raw_1d, ticker, len(batch)), is_daily=True)
+                df_d  = get_daily_df_for_ticker(ticker)
                 df_4h = build_nse_4h_from_1h(df_1h)
                 df_w  = build_weekly_from_daily(df_d)
 
@@ -531,6 +604,8 @@ def run_scan_cycle():
             except Exception as e:
                 logger.debug("Error processing %s: %s", symbol, e)
 
+        time.sleep(BATCH_DELAY_SEC)
+
     bot_status["last_scan_end"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     bot_status["last_scan_duration_sec"] = round(time.time() - t_start, 1)
 
@@ -547,7 +622,6 @@ def scanner_worker():
         time.sleep(SCAN_INTERVAL_SEC)
 
 
-# Single-instance lock (prevents duplicate scanner threads in Gunicorn)
 _lock_file = None
 
 def start_scanner_once():
